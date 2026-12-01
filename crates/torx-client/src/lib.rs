@@ -349,7 +349,9 @@ impl Client {
             }
             // The pending paste pipe reads alongside everything else.
             let paste_idx = self.app.paste_read.as_ref().map(|(f, _)| {
-                fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                // POLLHUP too: an empty pipe whose writer is gone must
+                // still wake us, or the paste never completes.
+                fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN | libc::POLLHUP, revents: 0 });
                 fds.len() - 1
             });
             if !fds.is_empty() {
@@ -370,14 +372,17 @@ impl Client {
                 // Dropping the guard without reading CANCELS the armed
                 // read: correct, the next poll re-arms.
             }
-            // Extra fds (checked after the wayland fd).
+            // Extra fds (checked after the wayland fd). The enumerate
+            // index is relative to the skipped wl fd; compare absolute
+            // positions for the paste fd.
             let skip = if wl_fd.is_some() { 1 } else { 0 };
-            for (i, fd) in fds.iter().skip(skip).enumerate() {
-                if fd.revents & libc::POLLIN != 0 {
-                    if Some(i) == paste_idx {
+            for (rel, fd) in fds.iter().skip(skip).enumerate() {
+                if fd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                    let abs = rel + skip;
+                    if Some(abs) == paste_idx {
                         paste_readable = true;
                     } else {
-                        ready.push(i);
+                        ready.push(rel);
                     }
                 }
             }
@@ -414,6 +419,9 @@ impl Client {
         };
         if done {
             if let Some((_, buf)) = self.app.paste_read.take() {
+                if std::env::var("SCREW_DEBUG").is_ok() {
+                    eprintln!("client: paste complete, {} bytes", buf.len());
+                }
                 let text = String::from_utf8_lossy(&buf).to_string();
                 self.app.events.push(Event::Clipboard { text });
             }
@@ -440,7 +448,10 @@ impl Client {
         let offer = self.app.selection_offer.clone();
         let mimes = offer.as_ref().and_then(|o| self.app.offer_mimes.get(&o.id()).cloned());
         let Some(offer) = offer else {
-            self.app.events.push(Event::Clipboard { text: String::new() });
+            // No offer: most likely our own recent copy (some compositors
+            // do not echo the selection back to the source client).
+            let text = self.app.source_text.clone().unwrap_or_default();
+            self.app.events.push(Event::Clipboard { text });
             return;
         };
         let mime = mimes
@@ -458,12 +469,15 @@ impl Client {
         unsafe { libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK) };
         use std::os::fd::BorrowedFd;
         let borrowed = unsafe { BorrowedFd::borrow_raw(write_fd) };
-        offer.receive(mime, borrowed);
+        offer.receive(mime.clone(), borrowed);
         unsafe { libc::close(write_fd) };
         // A previous request was still pending; drop it.
         self.app.paste_read = None;
         let file = unsafe { std::fs::File::from_raw_fd(read_fd) };
         self.app.paste_read = Some((file, Vec::new()));
+        if std::env::var("SCREW_DEBUG").is_ok() {
+            eprintln!("client: receive started, mime={mime}, offer={:?}", offer.id());
+        }
         self.queue.roundtrip(&mut self.app).expect("clipboard roundtrip");
     }
 
@@ -736,6 +750,9 @@ impl Dispatch<WlDataSource, ()> for App {
         use wayland_client::protocol::wl_data_source::Event as SEvent;
         if let SEvent::Send { fd, .. } = event {
             use std::io::Write;
+            if std::env::var("SCREW_DEBUG").is_ok() {
+                eprintln!("client: source send event, writing {} bytes", state.source_text.as_ref().map(|t| t.len()).unwrap_or(0));
+            }
             let mut file = std::fs::File::from(fd);
             if let Some(text) = &state.source_text {
                 let _ = file.write_all(text.as_bytes());
