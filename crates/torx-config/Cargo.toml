@@ -1,0 +1,8 @@
+[package]
+name = "torx-config"
+description = "JSONC configuration for Torx: parsing, validation, defaults, hot reload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
