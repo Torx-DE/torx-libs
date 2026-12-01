@@ -1,0 +1,10 @@
+[package]
+name = "torx-services"
+description = "System services for Torx: desktop entries, icon lookup, battery, clock (D-Bus services arrive in later milestones)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+png.workspace = true
+chrono.workspace = true
