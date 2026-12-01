@@ -1,0 +1,8 @@
+[package]
+name = "torx-style"
+description = "CSS subset engine for the Torx shell: parse, cascade, computed values"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
