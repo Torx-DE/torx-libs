@@ -1,0 +1,12 @@
+[package]
+name = "torx-shell"
+description = "Declarative shell UI for Torx: widget tree, flex layout, paint lists, widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+torx-style.workspace = true
+torx-layout.workspace = true
+torx-model.workspace = true
+torx-config.workspace = true
