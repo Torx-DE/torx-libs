@@ -1,0 +1,9 @@
+[package]
+name = "torx-model"
+description = "Shared window model: WindowState, per-mode slices, workspaces, transactions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+torx-layout.workspace = true
