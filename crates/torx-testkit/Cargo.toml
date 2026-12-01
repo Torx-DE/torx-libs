@@ -1,0 +1,13 @@
+[package]
+name = "torx-testkit"
+description = "Test harness and fixtures for Torx crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+torx-config.workspace = true
+torx-layout.workspace = true
+torx-model.workspace = true
+torx-style.workspace = true
+torx-shell.workspace = true

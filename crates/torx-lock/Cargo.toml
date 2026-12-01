@@ -1,0 +1,10 @@
+[package]
+name = "torx-lock"
+description = "torx-lock: ext-session-lock client (v0.1 ships a placeholder; the protocol integration is milestone C10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "torx-lock"
+path = "src/main.rs"
