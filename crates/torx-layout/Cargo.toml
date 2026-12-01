@@ -1,0 +1,8 @@
+[package]
+name = "torx-layout"
+description = "Pure layout engines for Torx: floating/stacking now, tiling and strip later"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
