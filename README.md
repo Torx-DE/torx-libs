@@ -19,7 +19,7 @@ through relative paths, so keep them side by side:
 | torx-config | JSONC config, defaults, validation |
 | torx-ipc | control protocol between torxctl and the compositor |
 | torx-services | desktop entries, icons, clock, battery |
-| torx-client | small Wayland client toolkit used by screw and torx-settings |
+| torx-client | small Wayland client toolkit (window, input, clipboard) used by screw and torx-settings |
 | torx-shell | widget tree, flex layout, paint lists, shell widgets |
 | torx-lock | placeholder for the session lock client |
 | torx-testkit | test fixtures |

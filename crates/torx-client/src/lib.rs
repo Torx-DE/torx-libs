@@ -10,6 +10,10 @@ use wayland_client::{
     protocol::{
         wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
+        wl_data_device::{self, WlDataDevice},
+        wl_data_device_manager::WlDataDeviceManager,
+        wl_data_offer::{self, WlDataOffer},
+        wl_data_source::{self, WlDataSource},
         wl_keyboard::{KeyState, KeymapFormat, WlKeyboard},
         wl_pointer::{ButtonState, WlPointer},
         wl_seat::WlSeat,
@@ -19,6 +23,7 @@ use wayland_client::{
     Connection, Dispatch, DispatchError, EventQueue, QueueHandle,
 };
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
+use wayland_client::Proxy as _;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
@@ -55,6 +60,8 @@ pub enum Event {
     /// The compositor asked for a new content size (resize, maximize,
     /// snap). The app must re-render at this size and present.
     Resize { width: u32, height: u32 },
+    /// The requested clipboard contents arrived ([`Client::request_clipboard`]).
+    Clipboard { text: String },
     Close,
     Configured,
 }
@@ -236,6 +243,18 @@ pub struct App {
     pub events: Vec<Event>,
     pub font_system: cosmic_text::FontSystem,
     pub swash_cache: cosmic_text::SwashCache,
+    data_device_manager: WlDataDeviceManager,
+    data_device: WlDataDevice,
+    /// The clipboard offer the compositor currently advertises.
+    selection_offer: Option<WlDataOffer>,
+    /// Mime types per offer, so receive() can pick a supported one.
+    offer_mimes: std::collections::HashMap<wayland_client::backend::ObjectId, Vec<String>>,
+    /// Text this client published (served on wl_data_source.send).
+    source_text: Option<String>,
+    /// Last input serial (keyboard/pointer), needed by set_selection.
+    last_serial: u32,
+    /// Pending paste: read end of the receive pipe + accumulated bytes.
+    paste_read: Option<(std::fs::File, Vec<u8>)>,
     closed: bool,
 }
 
@@ -261,6 +280,10 @@ fn connect(title: &str, app_id: &str, width: u32, height: u32) -> Client {
     }
     let keyboard = seat.get_keyboard(&qh, ());
     let pointer = seat.get_pointer(&qh, ());
+    let data_device_manager = globals
+        .bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ())
+        .expect("wl_data_device_manager");
+    let data_device = data_device_manager.get_data_device(&seat, &qh, ());
 
     let mut app = App {
         qh: qh.clone(),
@@ -280,6 +303,13 @@ fn connect(title: &str, app_id: &str, width: u32, height: u32) -> Client {
         events: Vec::new(),
         font_system: cosmic_text::FontSystem::new(),
         swash_cache: cosmic_text::SwashCache::new(),
+        data_device_manager,
+        data_device,
+        selection_offer: None,
+        offer_mimes: std::collections::HashMap::new(),
+        source_text: None,
+        last_serial: 0,
+        paste_read: None,
         closed: false,
     };
     let _ = (keyboard, pointer);
@@ -306,6 +336,7 @@ impl Client {
     /// (by index) became readable.
     pub fn poll_with_fds(&mut self, extra: &[RawFd], timeout_ms: i32) -> (Vec<Event>, Vec<usize>) {
         let mut ready = Vec::new();
+        let mut paste_readable = false;
         if self.app.events.is_empty() {
             let guard = self.conn.prepare_read();
             let wl_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd());
@@ -316,6 +347,11 @@ impl Client {
             for fd in extra {
                 fds.push(libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 });
             }
+            // The pending paste pipe reads alongside everything else.
+            let paste_idx = self.app.paste_read.as_ref().map(|(f, _)| {
+                fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                fds.len() - 1
+            });
             if !fds.is_empty() {
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             }
@@ -338,14 +374,97 @@ impl Client {
             let skip = if wl_fd.is_some() { 1 } else { 0 };
             for (i, fd) in fds.iter().skip(skip).enumerate() {
                 if fd.revents & libc::POLLIN != 0 {
-                    ready.push(i);
+                    if Some(i) == paste_idx {
+                        paste_readable = true;
+                    } else {
+                        ready.push(i);
+                    }
                 }
             }
+        }
+        // A readable paste pipe carries clipboard data; EOF completes it.
+        if paste_readable {
+            self.read_paste_chunk();
         }
         if let Err(err) = self.queue.dispatch_pending(&mut self.app) {
             eprintln!("client: dispatch error: {err:?}");
         }
         (std::mem::take(&mut self.app.events), ready)
+    }
+
+    fn read_paste_chunk(&mut self) {
+        use std::io::Read;
+        let done = 'done: {
+            if let Some((file, buf)) = &mut self.app.paste_read {
+                let mut tmp = [0u8; 8192];
+                match file.read(&mut tmp) {
+                    Ok(0) => break 'done true,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        break 'done false;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break 'done false,
+                    Err(e) => {
+                        eprintln!("client: paste read error: {e}");
+                        break 'done true;
+                    }
+                }
+            }
+            break 'done true;
+        };
+        if done {
+            if let Some((_, buf)) = self.app.paste_read.take() {
+                let text = String::from_utf8_lossy(&buf).to_string();
+                self.app.events.push(Event::Clipboard { text });
+            }
+        }
+    }
+
+    /// Publish text on the Wayland clipboard. Other clients (and other
+    /// Wayland compositors via wlr-data-control) can read it from now on.
+    pub fn set_clipboard(&mut self, text: &str) {
+        let source = self.app.data_device_manager.create_data_source(&self.app.qh, ());
+        source.offer("text/plain;charset=utf-8".to_string());
+        source.offer("text/plain".to_string());
+        source.offer("UTF8_STRING".to_string());
+        self.app.source_text = Some(text.to_owned());
+        self.app.data_device.set_selection(Some(&source), self.app.last_serial);
+    }
+
+    /// Ask for the current clipboard text; it arrives as
+    /// [`Event::Clipboard`] once the source client has written it.
+    pub fn request_clipboard(&mut self) {
+        if std::env::var("SCREW_DEBUG").is_ok() {
+            eprintln!("client: paste request, selection offer: {}", self.app.selection_offer.is_some());
+        }
+        let offer = self.app.selection_offer.clone();
+        let mimes = offer.as_ref().and_then(|o| self.app.offer_mimes.get(&o.id()).cloned());
+        let Some(offer) = offer else {
+            self.app.events.push(Event::Clipboard { text: String::new() });
+            return;
+        };
+        let mime = mimes
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m == "text/plain;charset=utf-8" || m == "text/plain" || m == "UTF8_STRING")
+            .unwrap_or_else(|| "text/plain;charset=utf-8".to_string());
+        let mut pipe_fds = [0i32; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            self.app.events.push(Event::Clipboard { text: String::new() });
+            return;
+        }
+        let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+        // Nonblocking: the source writes asynchronously.
+        unsafe { libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        use std::os::fd::BorrowedFd;
+        let borrowed = unsafe { BorrowedFd::borrow_raw(write_fd) };
+        offer.receive(mime, borrowed);
+        unsafe { libc::close(write_fd) };
+        // A previous request was still pending; drop it.
+        self.app.paste_read = None;
+        let file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+        self.app.paste_read = Some((file, Vec::new()));
+        self.queue.roundtrip(&mut self.app).expect("clipboard roundtrip");
     }
 
     pub fn closed(&self) -> bool {
@@ -533,7 +652,13 @@ impl Dispatch<WlKeyboard, ()> for App {
         }
         use wayland_protocols::xdg::shell::client::xdg_toplevel as _;
         match event {
-            wayland_client::protocol::wl_keyboard::Event::Key { key, state: kstate, .. } => {
+            wayland_client::protocol::wl_keyboard::Event::Enter { serial, .. } => {
+                state.last_serial = serial;
+            }
+            wayland_client::protocol::wl_keyboard::Event::Key { key, state: kstate, serial, .. } => {
+                if kstate == wayland_client::WEnum::Value(KeyState::Pressed) {
+                    state.last_serial = serial;
+                }
                 let pressed = kstate == wayland_client::WEnum::Value(KeyState::Pressed);
                 let (ch, special) = decode_key(key, state.mods.shift);
                 state.events.push(Event::Key(KeyEvent {
@@ -557,18 +682,72 @@ impl Dispatch<WlPointer, ()> for App {
         match event {
             PEvent::Motion { surface_x, surface_y, .. } => {
                 state.pointer_pos = (surface_x, surface_y);
+                // Drags need motion while the button is held; apps that
+                // ignore pressed motion are unaffected.
+                if state.pointer_pressed {
+                    state.events.push(Event::Pointer { x: surface_x, y: surface_y, pressed: true });
+                }
             }
             PEvent::Axis { axis, value, .. } => {
                 if axis == wayland_client::WEnum::Value(wayland_client::protocol::wl_pointer::Axis::VerticalScroll) {
                     state.events.push(Event::Scroll { dy: value });
                 }
             }
-            PEvent::Button { state: bstate, .. } => {
+            PEvent::Button { state: bstate, serial, .. } => {
                 state.pointer_pressed = bstate == wayland_client::WEnum::Value(ButtonState::Pressed);
+                if state.pointer_pressed {
+                    state.last_serial = serial;
+                }
                 let (x, y) = state.pointer_pos;
                 state.events.push(Event::Pointer { x, y, pressed: state.pointer_pressed });
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for App {
+    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlDataDevice, ()> for App {
+    fn event(state: &mut Self, _: &WlDataDevice, event: <WlDataDevice as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::protocol::wl_data_device::Event as DEvent;
+        match event {
+            DEvent::DataOffer { id } => {
+                state.offer_mimes.entry(id.id()).or_default();
+            }
+            DEvent::Selection { id } => {
+                state.selection_offer = id;
+            }
+            _ => {}
+        }
+    }
+
+    // The data_offer event (opcode 0) creates a child wl_data_offer
+    // object; without this override the queue panics on dispatch.
+    wayland_client::event_created_child!(App, WlDataDevice, [
+        0u16 => (WlDataOffer, ())
+    ]);
+}
+
+impl Dispatch<WlDataSource, ()> for App {
+    fn event(state: &mut Self, _: &WlDataSource, event: <WlDataSource as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::protocol::wl_data_source::Event as SEvent;
+        if let SEvent::Send { fd, .. } = event {
+            use std::io::Write;
+            let mut file = std::fs::File::from(fd);
+            if let Some(text) = &state.source_text {
+                let _ = file.write_all(text.as_bytes());
+            }
+        }
+    }
+}
+
+impl Dispatch<WlDataOffer, ()> for App {
+    fn event(state: &mut Self, offer: &WlDataOffer, event: <WlDataOffer as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state.offer_mimes.entry(offer.id()).or_default().push(mime_type);
         }
     }
 }
