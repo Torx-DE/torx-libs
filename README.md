@@ -34,4 +34,4 @@ The app icons in `crates/torx-shell/assets/icons/app` come from the
 Papirus icon theme by the Papirus Development Team (GPL-3.0). See
 `crates/torx-shell/assets/icons/app/CREDITS.md`.
 
-Everything else is MIT licensed, see LICENSE.
+Everything else is GPL-3.0 licensed, see LICENSE.
